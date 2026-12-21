@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"math"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -16,6 +16,7 @@ import (
 	"github.com/EduThemes/paper-lms/internal/domain/models"
 	"github.com/EduThemes/paper-lms/internal/repository"
 	repoPostgres "github.com/EduThemes/paper-lms/internal/repository/postgres"
+	"github.com/EduThemes/paper-lms/internal/security"
 )
 
 // --- Manifest XML structures ---
@@ -366,6 +367,15 @@ func (p *IMSCCParser) ParsePackage(ctx context.Context, courseID uint, userID ui
 	}
 	defer func() { _ = reader.Close() }()
 
+	// Zip-bomb guard: refuse a package that expands far beyond its size.
+	archiveSize, err := zipArchiveSize(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := security.CheckZipExpansion(reader.File, archiveSize); err != nil {
+		return nil, fmt.Errorf("refusing package: %w", err)
+	}
+
 	// Build a lookup map of zip file entries by name
 	zipFiles := make(map[string]*zip.File)
 	for _, f := range reader.File {
@@ -449,14 +459,18 @@ func (p *IMSCCParser) ParsePackage(ctx context.Context, courseID uint, userID ui
 	return result, nil
 }
 
-func parseManifest(f *zip.File) (*Manifest, error) {
-	rc, err := f.Open()
+// zipArchiveSize is the size on disk of the uploaded package, the base of the
+// zip-bomb expansion limit.
+func zipArchiveSize(zipPath string) (int64, error) {
+	st, err := os.Stat(zipPath)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("failed to stat zip file: %w", err)
 	}
-	defer func() { _ = rc.Close() }()
+	return st.Size(), nil
+}
 
-	data, err := io.ReadAll(rc)
+func parseManifest(f *zip.File) (*Manifest, error) {
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1276,13 +1290,11 @@ func readZipFile(zipFiles map[string]*zip.File, filePath string) ([]byte, error)
 		}
 	}
 
-	rc, err := f.Open()
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 	if err != nil {
-		return nil, fmt.Errorf("could not open %q: %w", filePath, err)
+		return nil, fmt.Errorf("could not read %q: %w", filePath, err)
 	}
-	defer func() { _ = rc.Close() }()
-
-	return io.ReadAll(rc)
+	return data, nil
 }
 
 // titleFromHref extracts a human-readable title from a file path.
@@ -1363,14 +1375,7 @@ func parseModuleMeta(zipFiles map[string]*zip.File, result *ImportResult) (
 		return moduleMeta, itemMeta
 	}
 
-	rc, err := f.Open()
-	if err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("could not open module_meta.xml: %v", err))
-		return moduleMeta, itemMeta
-	}
-	defer func() { _ = rc.Close() }()
-
-	data, err := io.ReadAll(rc)
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 	if err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("could not read module_meta.xml: %v", err))
 		return moduleMeta, itemMeta
