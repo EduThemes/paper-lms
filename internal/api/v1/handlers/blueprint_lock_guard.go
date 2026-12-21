@@ -378,9 +378,9 @@ func guardFormChanges(c *fiber.Ctx, contentType string, multipart bool) (map[str
 			}
 		}
 	} else {
-		c.Request().PostArgs().VisitAll(func(k, v []byte) {
+		for k, v := range c.Request().PostArgs().All() {
 			add(string(k), string(v))
-		})
+		}
 	}
 	out := make(map[string]json.RawMessage, len(values))
 	for name, vs := range values {

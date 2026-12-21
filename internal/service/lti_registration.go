@@ -559,7 +559,7 @@ func (s *LTIService) RegisterDynamicTool(ctx context.Context, registrationToken 
 	if !containsStr(reg.GrantTypes, "implicit") || !containsStr(reg.GrantTypes, "client_credentials") {
 		return nil, regInvalid("grant_types must include implicit and client_credentials")
 	}
-	if reg.TokenEndpointAuthMethod != "" && reg.TokenEndpointAuthMethod != "private_key_jwt" {
+	if reg.TokenEndpointAuthMethod != "" && reg.TokenEndpointAuthMethod != "private_key_jwt" { // #nosec G101 -- an OAuth auth-method name, not a credential
 		return nil, regInvalid("token_endpoint_auth_method must be private_key_jwt")
 	}
 	if reg.JWKSURI == "" {
