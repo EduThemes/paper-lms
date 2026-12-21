@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"math"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -16,6 +16,7 @@ import (
 	"github.com/EduThemes/paper-lms/internal/domain/models"
 	"github.com/EduThemes/paper-lms/internal/repository"
 	repoPostgres "github.com/EduThemes/paper-lms/internal/repository/postgres"
+	"github.com/EduThemes/paper-lms/internal/security"
 )
 
 // --- Manifest XML structures ---
@@ -366,14 +367,21 @@ func (p *IMSCCParser) ParsePackage(ctx context.Context, courseID uint, userID ui
 	}
 	defer func() { _ = reader.Close() }()
 
-	// Build a lookup map of zip file entries by name
-	zipFiles := make(map[string]*zip.File)
-	for _, f := range reader.File {
-		zipFiles[f.Name] = f
+	// Zip-bomb guard: refuse a package that expands far beyond its size.
+	archiveSize, err := zipArchiveSize(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := security.CheckZipExpansion(reader.File, archiveSize); err != nil {
+		return nil, fmt.Errorf("refusing package: %w", err)
 	}
 
+	// Build a lookup of zip file entries by name, with the import's read
+	// allowance (see zipEntries).
+	zipFiles := newZipEntries(reader.File)
+
 	// Read and parse imsmanifest.xml
-	manifestFile, ok := zipFiles["imsmanifest.xml"]
+	manifestFile, ok := zipFiles.files["imsmanifest.xml"]
 	if !ok {
 		return nil, fmt.Errorf("imsmanifest.xml not found in package")
 	}
@@ -449,14 +457,18 @@ func (p *IMSCCParser) ParsePackage(ctx context.Context, courseID uint, userID ui
 	return result, nil
 }
 
-func parseManifest(f *zip.File) (*Manifest, error) {
-	rc, err := f.Open()
+// zipArchiveSize is the size on disk of the uploaded package, the base of the
+// zip-bomb expansion limit.
+func zipArchiveSize(zipPath string) (int64, error) {
+	st, err := os.Stat(zipPath)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("failed to stat zip file: %w", err)
 	}
-	defer func() { _ = rc.Close() }()
+	return st.Size(), nil
+}
 
-	data, err := io.ReadAll(rc)
+func parseManifest(f *zip.File) (*Manifest, error) {
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +553,7 @@ func (p *IMSCCParser) processOrganization(
 	courseID uint,
 	org ManifestOrganization,
 	resourceMap map[string]ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	// Walk past wrapper items so that for nested cartridges (e.g. Canvas
@@ -640,7 +652,7 @@ func (p *IMSCCParser) importResource(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -743,7 +755,7 @@ func (p *IMSCCParser) importWebContent(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -832,7 +844,7 @@ func (p *IMSCCParser) importDiscussion(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -966,7 +978,7 @@ func (p *IMSCCParser) importAssignment(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -1061,7 +1073,7 @@ func (p *IMSCCParser) importQuiz(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -1156,7 +1168,7 @@ func (p *IMSCCParser) importWebLink(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	module *models.ContextModule,
 	position int,
 	result *ImportResult,
@@ -1264,25 +1276,69 @@ func (p *IMSCCParser) createModuleItem(
 	result.CreatedEntities = append(result.CreatedEntities, EntityRef{Type: "ContentTag", ID: tag.ID})
 }
 
-// readZipFile reads the contents of a file inside the zip by its path.
-func readZipFile(zipFiles map[string]*zip.File, filePath string) ([]byte, error) {
-	f, ok := zipFiles[filePath]
+// Read allowance for one import: readZipFile may decompress, in total, this
+// many times the package's declared size (at least zipReadAllowanceFloor).
+// Each manifest resource reads its own file, and one file may back many
+// resources, so without a cap a small package that points hundreds of items
+// at one large, highly compressed page would be decompressed hundreds of
+// times. Real packages read most files once, a few twice.
+const (
+	zipReadAllowanceFactor        = 4
+	zipReadAllowanceFloor  uint64 = 256 << 20
+)
+
+// zipEntries indexes a package's entries by name and tracks how much more
+// readZipFile may decompress during this import.
+type zipEntries struct {
+	files     map[string]*zip.File
+	readsLeft uint64
+}
+
+func newZipEntries(files []*zip.File) *zipEntries {
+	z := &zipEntries{files: make(map[string]*zip.File, len(files))}
+	var declared uint64
+	for _, f := range files {
+		z.files[f.Name] = f
+		declared += f.UncompressedSize64 // CheckZipExpansion has bounded the sum
+	}
+	z.readsLeft = zipReadAllowanceFloor
+	if declared <= math.MaxUint64/zipReadAllowanceFactor {
+		if a := declared * zipReadAllowanceFactor; a > z.readsLeft {
+			z.readsLeft = a
+		}
+	}
+	return z
+}
+
+// readZipFile reads the contents of a file inside the zip by its path,
+// charging its declared size against the import's read allowance.
+// archive/zip refuses an entry that yields more than it declares, so the
+// declared size is what the read can cost.
+func readZipFile(zipFiles *zipEntries, filePath string) ([]byte, error) {
+	f, ok := zipFiles.files[filePath]
 	if !ok {
 		// Try with/without leading slash
 		alt := strings.TrimPrefix(filePath, "/")
-		f, ok = zipFiles[alt]
+		f, ok = zipFiles.files[alt]
 		if !ok {
 			return nil, fmt.Errorf("file %q not found in zip", filePath)
 		}
 	}
 
-	rc, err := f.Open()
-	if err != nil {
-		return nil, fmt.Errorf("could not open %q: %w", filePath, err)
+	// An entry over the per-entry cap is refused by ReadZipEntry before it
+	// decompresses anything, so it is not charged.
+	if f.UncompressedSize64 <= uint64(security.MaxZipEntryBytes) {
+		if f.UncompressedSize64 > zipFiles.readsLeft {
+			return nil, fmt.Errorf("could not read %q: package read allowance used up: %w", filePath, security.ErrZipTooLarge)
+		}
+		zipFiles.readsLeft -= f.UncompressedSize64
 	}
-	defer func() { _ = rc.Close() }()
 
-	return io.ReadAll(rc)
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
+	if err != nil {
+		return nil, fmt.Errorf("could not read %q: %w", filePath, err)
+	}
+	return data, nil
 }
 
 // titleFromHref extracts a human-readable title from a file path.
@@ -1352,25 +1408,18 @@ type ccModuleItemXML struct {
 // processOrganization sees as topItem.Identifier). Items are keyed by their
 // IdentifierRef where set, falling back to Identifier — so importResource can
 // look the meta up using the resource ref it already has in hand.
-func parseModuleMeta(zipFiles map[string]*zip.File, result *ImportResult) (
+func parseModuleMeta(zipFiles *zipEntries, result *ImportResult) (
 	map[string]CCModuleSettings, map[string]CCItemSettings,
 ) {
 	moduleMeta := map[string]CCModuleSettings{}
 	itemMeta := map[string]CCItemSettings{}
 
-	f, ok := zipFiles["course_settings/module_meta.xml"]
+	f, ok := zipFiles.files["course_settings/module_meta.xml"]
 	if !ok {
 		return moduleMeta, itemMeta
 	}
 
-	rc, err := f.Open()
-	if err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("could not open module_meta.xml: %v", err))
-		return moduleMeta, itemMeta
-	}
-	defer func() { _ = rc.Close() }()
-
-	data, err := io.ReadAll(rc)
+	data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 	if err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("could not read module_meta.xml: %v", err))
 		return moduleMeta, itemMeta
@@ -1439,7 +1488,7 @@ func parseBoolFlag(s string) bool {
 func (p *IMSCCParser) extractFiles(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	_ map[string]bool,
 	result *ImportResult,
 ) error {
@@ -1449,7 +1498,7 @@ func (p *IMSCCParser) extractFiles(
 	}
 	folders := map[string]uint{}
 
-	for name, f := range zipFiles {
+	for name, f := range zipFiles.files {
 		if strings.HasSuffix(name, "/") || f.UncompressedSize64 == 0 {
 			continue // directory entry
 		}
@@ -1788,7 +1837,7 @@ func (p *IMSCCParser) CleanupFailedImport(ctx context.Context, courseID uint, re
 func (p *IMSCCParser) parseAssignmentGroups(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	if p.assignmentGroupRepo == nil {
@@ -1840,7 +1889,7 @@ func (p *IMSCCParser) parseAssignmentGroups(
 // given QTI href in the cartridge, parses it, and returns the populated
 // canvasQuizMeta or nil if the file is absent / unparseable. We treat a
 // parse failure as a soft miss so the QTI-only path still completes.
-func readQuizMeta(zipFiles map[string]*zip.File, qtiHref string) *canvasQuizMeta {
+func readQuizMeta(zipFiles *zipEntries, qtiHref string) *canvasQuizMeta {
 	dir := path.Dir(qtiHref)
 	candidate := path.Join(dir, "assessment_meta.xml")
 	data, err := readZipFile(zipFiles, candidate)
@@ -1939,7 +1988,7 @@ func (p *IMSCCParser) importQuestionBank(
 	ctx context.Context,
 	courseID uint,
 	res ManifestResource,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	href := res.Href

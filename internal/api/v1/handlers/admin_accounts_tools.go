@@ -204,12 +204,12 @@ func reportParamsFromRequest(c *fiber.Ctx) (map[string]any, error) {
 		}
 		return params, nil
 	}
-	c.Request().PostArgs().VisitAll(func(k, v []byte) {
+	for k, v := range c.Request().PostArgs().All() {
 		key := string(k)
 		if strings.HasPrefix(key, "parameters[") && strings.HasSuffix(key, "]") {
 			params[strings.TrimSuffix(strings.TrimPrefix(key, "parameters["), "]")] = string(v)
 		}
-	})
+	}
 	return params, nil
 }
 

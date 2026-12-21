@@ -1,5 +1,5 @@
 # Build stage
-# go1.26.x to match the go.mod `toolchain go1.26.9` directive (patched
+# go1.26.x to match the go.mod `toolchain go1.26.12` directive (patched
 # stdlib — see GO-2026-* in the toolchain comment). A 1.25 base would force
 # `go build` to download the toolchain at build time; matching it here keeps
 # the production binary on the patched stdlib with no build-time download.
@@ -28,11 +28,22 @@ WORKDIR /app
 COPY --from=builder /paper-lms .
 COPY --from=builder /migrate .
 
-# NOTE (security follow-up): run as a non-root USER. Deferred until the
-# compose layer makes the file-storage volume (/data/files) writable by that
-# user — a named volume is root-owned by default, so a bare `USER app` would
-# silently break uploads. Do it together with `user:`/an init-chown in
-# docker-compose.prod.yml, then verify an upload end-to-end.
+# Run as an unprivileged user (uid/gid 10001). /data/files is created here,
+# owned by that user, so a new named volume starts out writable (Docker copies
+# the mountpoint's owner into an empty volume). A volume or bind mount that
+# already exists keeps its old owner: scripts/deploy.sh hands it to 10001
+# before it restarts the backend, then checks that uploads can be written.
+RUN addgroup -S -g 10001 paper \
+ && adduser -S -D -H -u 10001 -G paper -s /sbin/nologin paper \
+ && mkdir -p /data/files \
+ && chown paper:paper /data/files
+
+# The app's default (./storage/files, under the root-owned /app) is not
+# writable by that user; docker-compose.prod.yml sets the same path.
+ENV FILE_STORAGE_PATH=/data/files
+
+USER 10001:10001
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

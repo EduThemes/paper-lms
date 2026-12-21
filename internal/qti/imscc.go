@@ -4,9 +4,11 @@ import (
 	"archive/zip"
 	"encoding/xml"
 	"fmt"
-	"io"
+	"os"
 	"path"
 	"strings"
+
+	"github.com/EduThemes/paper-lms/internal/security"
 )
 
 // imsccBundle is the in-memory view of a Common Cartridge .imscc zip.
@@ -43,6 +45,9 @@ type imsFile struct {
 	Href string `xml:"href,attr"`
 }
 
+// maxBundleBytes caps what openIMSCC holds in memory for one bundle.
+const maxBundleBytes int64 = 1 << 30
+
 // openIMSCC reads a .imscc zip file into memory. It returns an error if
 // the file is not a valid zip; it does NOT error on a missing manifest
 // (some hand-rolled exports skip the manifest). The caller should check
@@ -54,24 +59,42 @@ func openIMSCC(zipPath string) (*imsccBundle, error) {
 	}
 	defer func() { _ = zr.Close() }()
 
+	// Zip-bomb guard: every entry is read into memory below, so refuse a
+	// bundle that expands far beyond its size on disk.
+	st, err := os.Stat(zipPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat imscc zip: %w", err)
+	}
+	if err := security.CheckZipExpansion(zr.File, st.Size()); err != nil {
+		return nil, fmt.Errorf("refusing imscc zip: %w", err)
+	}
+
 	b := &imsccBundle{files: make(map[string][]byte)}
+	var held int64
 
 	for _, f := range zr.File {
 		// Skip directories — Canvas exports them with trailing slashes.
 		if strings.HasSuffix(f.Name, "/") {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, fmt.Errorf("open %q in zip: %w", f.Name, err)
+		// The bundle only looks up the manifest and QTI XML by path, and
+		// those are far below the entry cap: an entry over it (a large
+		// video) is left out rather than failing the import.
+		if f.UncompressedSize64 > uint64(security.MaxZipEntryBytes) {
+			continue
 		}
-		data, err := io.ReadAll(rc)
-		_ = rc.Close()
+		data, err := security.ReadZipEntry(f, security.MaxZipEntryBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read %q from zip: %w", f.Name, err)
 		}
 		// Normalize separators — defensive; Canvas writes "/" but
 		// some tools (Windows zips) write "\".
+		// Every entry stays in memory at once, so cap the whole bundle too:
+		// the expansion check alone allows 100x the upload.
+		held += int64(len(data))
+		if held > maxBundleBytes {
+			return nil, fmt.Errorf("refusing imscc zip: %w: more than %d bytes held in memory", security.ErrZipTooLarge, maxBundleBytes)
+		}
 		key := strings.ReplaceAll(f.Name, "\\", "/")
 		b.files[key] = data
 	}
@@ -216,4 +239,3 @@ func (b *imsccBundle) resolvePath(href string) ([]byte, string, bool) {
 	}
 	return nil, "", false
 }
-

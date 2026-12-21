@@ -1,7 +1,6 @@
 package service
 
 import (
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -42,7 +41,7 @@ type ccCourseSettings struct {
 func (p *IMSCCParser) parseCourseSettingsXML(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	if p.courseRepo == nil {
@@ -156,7 +155,7 @@ type ccRubricAssoc struct {
 func (p *IMSCCParser) parseRubricsXML(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	if p.rubricRepo == nil {
@@ -327,7 +326,7 @@ type ccOutcome struct {
 func (p *IMSCCParser) parseLearningOutcomesXML(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	if p.outcomeGroupRepo == nil || p.outcomeRepo == nil {
@@ -457,7 +456,7 @@ type ccEvent struct {
 func (p *IMSCCParser) parseEventsXML(
 	ctx context.Context,
 	courseID uint,
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	result *ImportResult,
 ) {
 	if p.calendarEventRepo == nil {
@@ -513,7 +512,7 @@ func (p *IMSCCParser) parseEventsXML(
 // DeveloperKeyID FK; the import flow has no clean way to mint or look up a
 // key automatically.
 func (p *IMSCCParser) warnSkippedLTI(
-	zipFiles map[string]*zip.File,
+	zipFiles *zipEntries,
 	res ManifestResource,
 	result *ImportResult,
 ) {

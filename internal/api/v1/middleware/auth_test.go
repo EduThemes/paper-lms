@@ -313,7 +313,9 @@ func TestProtected_HeaderPriority(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Build a request with BOTH header and cookie set
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/protected", nil)
+	// Absolute URL: fasthttp (since 1.70) rejects HTTP/1.1 requests without
+	// a Host header, and a bare path gives the request none.
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com/protected", nil)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+headerToken)
 	req.AddCookie(&http.Cookie{Name: "paper_session", Value: cookieToken})

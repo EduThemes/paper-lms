@@ -29,13 +29,13 @@ func SetPaginationHeaders(c *fiber.Ctx, totalCount int64, page, perPage int) {
 
 	// Preserve the original query parameters, in order, minus page/per_page.
 	var kept []string
-	c.Request().URI().QueryArgs().VisitAll(func(key, value []byte) {
+	for key, value := range c.Request().URI().QueryArgs().All() {
 		k := string(key)
 		if k == "page" || k == "per_page" {
-			return
+			continue
 		}
 		kept = append(kept, url.QueryEscape(k)+"="+url.QueryEscape(string(value)))
-	})
+	}
 	prefix := ""
 	if len(kept) > 0 {
 		prefix = strings.Join(kept, "&") + "&"

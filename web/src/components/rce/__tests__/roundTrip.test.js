@@ -93,6 +93,12 @@ describe('imported Canvas HTML round-trips through the editor (G003)', () => {
     expect(out).toContain('<dl><dt>Term</dt><dd>Definition</dd></dl>');
   });
 
+  it('keeps escaped markup in raw blocks as text, never as elements', () => {
+    const out = roundTrip('<figure><figcaption>&lt;img src=x onerror=alert(1)&gt; 2 &lt; 3</figcaption></figure>');
+    expect(out).toContain('&lt;img src=x onerror=alert(1)&gt; 2 &lt; 3');
+    expect(out).not.toMatch(/<img[^>]*onerror/);
+  });
+
   it('keeps trusted embeds without double-wrapping them', () => {
     const out = roundTrip('<div class="rce-embed"><iframe src="https://www.youtube.com/embed/abc123XYZ" title="Video"></iframe></div>');
     expect(out.match(/rce-embed/g)).toHaveLength(1);
