@@ -44,6 +44,10 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    # nginx runs as uid 101 (Dockerfile.frontend); this lets it bind 80/443
+    # inside its own network namespace. Docker 20.10+ already defaults to it.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
     volumes:
       - ./certs:/etc/nginx/certs:ro
     depends_on:

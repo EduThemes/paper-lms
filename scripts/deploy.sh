@@ -104,6 +104,79 @@ probe_backend() {
   return $rc
 }
 
+# The backend image runs as uid/gid 10001 and the frontend (nginx) as
+# uid/gid 101 (deployments/docker/Dockerfile.*). Containers before
+# 2026-12 ran as root, so storage they wrote is root-owned.
+
+# backend_ids prints "uid:gid" the new backend really runs as: the image's
+# USER, or a `user:` the host override sets, which wins over it.
+backend_ids() {
+  IMAGE_TAG=latest dc run --rm --no-deps -T --entrypoint /bin/sh backend -c 'echo "$(id -u):$(id -g)"' | tr -d '\r'
+}
+
+# own_file_storage hands the backend's file storage to the uid:gid the new
+# backend runs as. `own_file_storage run` uses a one-off root container with
+# the service's own volumes (override included); `own_file_storage exec`
+# runs as root inside the live backend, once no root-era writer is left.
+# Only entries not already owned are touched, so a re-run is quick, and
+# storage that is already the backend's (say, an override's user) is left
+# as it is.
+own_file_storage() {
+  local ids script
+  ids=$(backend_ids) || return 1
+  case "$ids" in
+    *[!0-9:]*|"") return 1 ;;
+    0:*) return 0 ;;  # an override runs the backend as root: nothing to do
+  esac
+  script='d="${FILE_STORAGE_PATH:-/data/files}"; [ -d "$d" ] || exit 0;
+    find "$d" \( ! -user '"${ids%%:*}"' -o ! -group '"${ids##*:}"' \) -exec chown -h '"$ids"' {} +'
+  if [ "$1" = exec ]; then
+    dc exec -T --user 0 backend /bin/sh -c "$script"
+  else
+    IMAGE_TAG=latest dc run --rm --no-deps -T --user 0 --entrypoint /bin/sh backend -c "$script"
+  fi
+}
+
+# nginx_preflight runs `nginx -t` in the new frontend image with this host's
+# mounts. Sets NGINX_TEST (output) and NGINX_RC (0 = usable).
+nginx_preflight() {
+  set +e
+  NGINX_TEST=$(IMAGE_TAG=latest dc run --rm --no-deps -T --entrypoint nginx frontend -t 2>&1)
+  NGINX_RC=$?
+  set -e
+  if [ $NGINX_RC -ne 0 ] && printf '%s' "$NGINX_TEST" | grep -q 'host not found in upstream'; then
+    warn "nginx -t stopped at 'host not found in upstream' (no backend running), so certs and ports were not checked; the frontend start check will catch a problem."
+    NGINX_RC=0
+  fi
+  return $NGINX_RC
+}
+
+# grant_certs_to_nginx makes the TLS files the running frontend mounts at
+# /etc/nginx/certs readable by gid 101 (chgrp 101, chmod g+r), the group the
+# frontend now runs as. Root-only key files were fine while nginx's master ran
+# as root. Uses the mount the running container really has, override
+# included, and only adds group read; nothing becomes world-readable.
+grant_certs_to_nginx() {
+  local cid mount kind name src target
+  cid=$(dc ps -q frontend 2>/dev/null | head -1)
+  [ -n "$cid" ] || return 1
+  mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/nginx/certs"}}{{.Type}}|{{.Name}}|{{.Source}}{{end}}{{end}}' "$cid")
+  IFS='|' read -r kind name src <<<"$mount"
+  case "$kind" in
+    bind)   target="$src" ;;
+    volume) target="$name" ;;
+    *)      return 1 ;;
+  esac
+  [ -n "$target" ] || return 1
+  warn "nginx runs as uid/gid 101 now; giving gid 101 read access to the TLS files in $target"
+  local g101
+  g101=$(getent group 101 2>/dev/null | cut -d: -f1 || true)
+  warn "  (gid 101 on this host is: ${g101:-no named group})"
+  docker run --rm --user 0 --entrypoint /bin/sh -v "$target:/c" "paper-lms-frontend:latest" -c \
+    'chgrp -R 101 /c && find /c -type f -exec chmod g+r {} + && find /c -type d -exec chmod g+rx {} +' \
+    | tee -a "$DEPLOY_LOG"
+}
+
 log()   { echo -e "${BLUE}[DEPLOY]${NC} $*" | tee -a "$DEPLOY_LOG" 2>/dev/null || echo -e "${BLUE}[DEPLOY]${NC} $*"; }
 ok()    { echo -e "${GREEN}[  OK  ]${NC} $*" | tee -a "$DEPLOY_LOG" 2>/dev/null || echo -e "${GREEN}[  OK  ]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[ WARN ]${NC} $*" | tee -a "$DEPLOY_LOG" 2>/dev/null || echo -e "${YELLOW}[ WARN ]${NC} $*"; }
@@ -366,6 +439,37 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
+# Step 5b: Check the new images can run as their non-root users
+# ---------------------------------------------------------------------------
+# Done before migrations, so a failure here leaves the old release running
+# untouched.
+log "Step 5b: Non-root pre-flight"
+
+if [ "$DRY_RUN" = true ]; then
+  log "[DRY RUN] Would hand file storage to the backend's user and run nginx -t as uid 101"
+else
+  own_file_storage run \
+    || fail "Could not hand file storage to the backend's user. Previous containers are still running."
+  ok "File storage owned by the backend's user ($(backend_ids))"
+
+  # nginx -t reads the config and the TLS cert/key from this host's mounts,
+  # as the image's own user. "host not found in upstream" only means no
+  # backend container is up yet (first deploy), not a broken config.
+  if ! nginx_preflight; then
+    if printf '%s' "$NGINX_TEST" | grep -qE 'cannot load certificate.*/etc/nginx/certs/.*Permission denied' && grant_certs_to_nginx; then
+      nginx_preflight || true
+    fi
+  fi
+  if [ $NGINX_RC -ne 0 ]; then
+    printf '%s\n' "$NGINX_TEST" | tee -a "$DEPLOY_LOG"
+    fail "New frontend image failed 'nginx -t' as uid 101. Previous containers are still running."
+  fi
+  ok "nginx -t passes as uid 101"
+fi
+
+echo ""
+
+# ---------------------------------------------------------------------------
 # Step 6: Run database migrations
 # ---------------------------------------------------------------------------
 log "Step 6: Running database migrations"
@@ -431,16 +535,22 @@ else
     rollback "Backend failed health check after ${HEALTH_TIMEOUT}s"
   fi
 
+  # The old (root) backend kept serving until just now: hand over anything
+  # it wrote since Step 5b. No root-era writer is left at this point.
+  own_file_storage exec || rollback "Could not hand file storage to the backend's user"
+
   # Restart frontend
   log "Restarting frontend..."
   VERSION="$VERSION" IMAGE_TAG=latest dc up -d --no-deps frontend
 
-  # Brief wait for frontend to start
-  sleep 3
-
-  # Check frontend is running
-  if ! dc ps frontend 2>/dev/null | grep -q "Up"; then
-    rollback "Frontend failed to start"
+  # Give nginx time to start, then make sure the new container is running
+  # and has not restarted (a crash loop can show "Up" between restarts).
+  sleep 5
+  FRONTEND_CID=$(dc ps -q frontend 2>/dev/null | head -1)
+  FRONTEND_STATE=$( [ -n "$FRONTEND_CID" ] && docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$FRONTEND_CID" 2>/dev/null || true)
+  if [ "$FRONTEND_STATE" != "true 0" ]; then
+    dc logs --tail 20 frontend 2>&1 | tee -a "$DEPLOY_LOG" || true
+    rollback "Frontend failed to start (state: ${FRONTEND_STATE:-none})"
   fi
   ok "Frontend started"
 fi
@@ -473,6 +583,14 @@ else
   else
     warn "/ready returned: ${READY_RESPONSE:-<empty>}"
     rollback "Readiness check failed"
+  fi
+
+  # The backend no longer runs as root: make sure it can still write
+  # uploads. /health and /ready don't touch file storage.
+  if dc exec -T backend sh -c 'd="${FILE_STORAGE_PATH:-/data/files}"; [ ! -d "$d" ] || { f="$d/.deploy-write-check"; : > "$f" && rm -f "$f"; }'; then
+    ok "File storage is writable by the backend"
+  else
+    rollback "Backend cannot write to its file storage"
   fi
 
   # List all service states
