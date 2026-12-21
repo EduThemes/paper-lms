@@ -134,15 +134,17 @@ export const Details = Node.create({
 
 export const RAW_BLOCK_TAGS = ['figure', 'video', 'audio', 'dl', 'picture'];
 
-// ProseMirror's renderSpec only accepts arrays (and text nodes), so the
-// sanitized element is converted to a nested DOMOutputSpec.
+// ProseMirror's renderSpec accepts arrays, element nodes and plain strings
+// (rendered as text nodes, never parsed as HTML), so the sanitized element is
+// converted to a nested DOMOutputSpec. Text goes in as a string: since
+// prosemirror-model 1.25.13 a DOM Text node in a spec throws.
 function elementToSpec(el) {
   const attrs = {};
   for (const { name, value } of Array.from(el.attributes)) attrs[name] = value;
   const children = [];
   el.childNodes.forEach((child) => {
     if (child.nodeType === 1) children.push(elementToSpec(child));
-    else if (child.nodeType === 3) children.push(document.createTextNode(child.nodeValue));
+    else if (child.nodeType === 3) children.push(child.nodeValue);
   });
   return [el.tagName.toLowerCase(), attrs, ...children];
 }
